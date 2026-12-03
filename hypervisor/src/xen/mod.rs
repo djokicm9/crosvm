@@ -6,7 +6,7 @@
 mod x86_64;
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
-mod xen_sys;
+pub mod xen_sys;
 use xen_sys::*;
 
 use std::cmp::Reverse;
@@ -25,8 +25,6 @@ use base::Protection;
 use base::RawDescriptor;
 use base::Result;
 use base::SafeDescriptor;
-
-
 
 use sync::Mutex;
 use vm_memory::GuestAddress;
@@ -61,10 +59,6 @@ use base::info;
 pub const fn XENMEM_resource_ioreq_server_frame_ioreq(n: u64) -> u64 {
     1 + n
 }
-
-// Using local, casted variants of constants due to binding generation mismatch
-const IOREQ_READ_U8: u8 = IOREQ_READ as u8;
-const IOREQ_WRITE_U8: u8 = IOREQ_WRITE as u8;
 
 pub struct XenIoreqMapping {
     resource: NonNull<xenforeignmemory_resource_handle>,
@@ -190,10 +184,23 @@ impl XenIoreqServer {
         Ok(())
     }
 
-    pub fn run_event_loop(&mut self, xen: &Xen) -> Result<()> {
+    pub fn run_event_loop<F>(
+        &mut self,
+        xen: &Xen,
+        mut handle_ioreq: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(&mut ioreq) -> anyhow::Result<()>
+    {
         loop {
+            info!("Running Xen IOREQ server event processing...");
             // Wait for a notification from Xen.
             let port = xen.wait_event_channel()?;
+
+            info!(
+                "Received event-channel notification: port={}, bound ports={:?}",
+                port, self.evtchn_ports
+            );
 
             // Find the vCPU associated with this local event-channel port.
             let vcpu_id = self
@@ -205,6 +212,14 @@ impl XenIoreqServer {
             // Get the corresponding IOREQ entry from the shared page.
             let ioreq = self.get_vcpu_ioreq_mut(vcpu_id)?;
 
+            info!(
+                "IOREQ received: vcpu={}, port={}, state={}, expected_ready={}",
+                vcpu_id,
+                port,
+                ioreq.state(),
+                STATE_IOREQ_READY
+            );
+
             // Xen should have submitted a request.
             if ioreq.state() != STATE_IOREQ_READY as u8 {
                 xen.unmask_event_channel(port)?;
@@ -214,8 +229,10 @@ impl XenIoreqServer {
             // Mark the request as being processed.
             ioreq.set_state(STATE_IOREQ_INPROCESS as u8);
 
-            // Handle the MMIO request.
-            Self::handle_ioreq(ioreq)?;
+            // Delegate MMIO handling to crosvm.
+            handle_ioreq(ioreq)?;
+
+            ioreq.set_state(STATE_IORESP_READY as u8);
 
             // Notify Xen that the response is ready.
             xen.notify_event_channel(port)?;
@@ -239,43 +256,6 @@ impl XenIoreqServer {
             .ok_or_else(|| base::Error::new(libc::EINVAL))?;
 
         Ok(ioreq)
-    }
-
-    fn handle_ioreq(req: &mut ioreq_t) -> Result<()> {
-        if req.type_ != IOREQ_TYPE_COPY as u8 {
-            return Err(base::Error::new(libc::EINVAL));
-        }
-
-        if req.data_is_ptr() != 0 {
-            // Not supported in the initial implementation.
-            return Err(base::Error::new(libc::EINVAL));
-        }
-
-        match req.dir() {
-            IOREQ_READ_U8 => {
-                info!(
-                    "MMIO read: addr={:#x}, size={}",
-                    req.addr,
-                    req.size
-                );
-
-                // Temporary test response.
-                req.data = 0x1234_5678;
-            }
-            IOREQ_WRITE_U8 => {
-                info!(
-                    "MMIO write: addr={:#x}, size={}, value={:#x}",
-                    req.addr,
-                    req.size,
-                    req.data
-                );
-            }
-            _ => return Err(base::Error::new(libc::EINVAL)),
-        }
-
-        req.set_state(STATE_IORESP_READY as u8);
-
-        Ok(())
     }
 }
 
@@ -389,19 +369,19 @@ impl Xen {
     }
 
     pub fn wait_event_channel(&self) -> Result<evtchn_port_t> {
-        let mut port: evtchn_port_t = 0;
-
-        let ret = unsafe {
-            xenevtchn_pending(
-                self.xeh.as_ptr(),
-            )
+        let port = unsafe {
+            xenevtchn_pending(self.xeh.as_ptr())
         };
 
-        if ret < 0 {
-            return Err(base::Error::new(libc::EIO));
+        if port < 0 {
+            let err = std::io::Error::last_os_error();
+            info!("xenevtchn_pending() failed: {}", err);
+            return Err(base::Error::new(
+                err.raw_os_error().unwrap_or(libc::EIO)
+            ));
         }
 
-        Ok(port)
+        Ok(port as evtchn_port_t)
     }
 
     pub fn unmask_event_channel(&self, port: evtchn_port_t) -> Result<()> {

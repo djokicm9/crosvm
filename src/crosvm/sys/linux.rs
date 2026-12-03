@@ -200,6 +200,14 @@ use crate::crosvm::sys::linux::config::{
     XenDeviceConfig,
     DeviceRegion,
 };
+#[cfg(all(target_arch = "aarch64", feature = "xen"))]
+use hypervisor::xen::xen_sys::{
+    ioreq_t,
+    IOREQ_TYPE_COPY,
+    IOREQ_TYPE_INVALIDATE,
+    IOREQ_READ,
+    IOREQ_WRITE,
+};
 use crate::crosvm::config::InputDeviceOption;
 use crate::crosvm::config::IrqChipKind;
 use crate::crosvm::config::DEFAULT_TOUCH_DEVICE_HEIGHT;
@@ -1950,12 +1958,75 @@ fn run_kvm(device_path: Option<&Path>, cfg: Config, components: VmComponents) ->
 }
 
 #[cfg(all(target_arch = "aarch64", feature = "xen"))]
+fn handle_ioreq(mmio_bus: &Bus, req: &mut ioreq_t) -> Result<()> {
+    let mut data = req.data.to_le_bytes();
+    let size = req.size as usize;
+    // Using local, casted variants of constants due to binding generation mismatch
+    const IOREQ_READ_U8: u8 = IOREQ_READ as u8;
+    const IOREQ_WRITE_U8: u8 = IOREQ_WRITE as u8;
+
+    info!(
+        "Processing IOREQ: type={}, addr={:#x}, data={:#x}, size={}, count={}, \
+        dir={}, data_is_ptr={}, state={}",
+        req.type_,
+        req.addr,
+        req.data,
+        req.size,
+        req.count,
+        req.dir(),
+        req.data_is_ptr(),
+        req.state(),
+    );
+
+    if req.type_ != IOREQ_TYPE_COPY as u8 {
+        if req.type_ == IOREQ_TYPE_INVALIDATE as u8 {
+            info!("IOREQ_TYPE_INVALIDATE: no map-cache invalidation required with current support");
+            return Ok(());
+        }
+
+        bail!("Unsupported IOREQ type: {}", req.type_);
+    }
+
+    if req.data_is_ptr() != 0 {
+        // Not supported in the initial implementation.
+        bail!("IOREQ pointer data is not supported");
+    }
+
+    match req.dir() {
+        IOREQ_READ_U8 => {
+            info!(
+                "MMIO read: addr={:#x}, size={}",
+                req.addr,
+                req.size
+            );
+            mmio_bus.read(req.addr, &mut data[..size]);
+            req.data = u64::from_le_bytes(data);
+        }
+        IOREQ_WRITE_U8 => {
+            info!(
+                "MMIO write: addr={:#x}, size={}, value={:#x}",
+                req.addr,
+                req.size,
+                req.data
+            );
+            mmio_bus.write(req.addr, &data[..size]);
+        }
+        dir => bail!("Unsupported IOREQ direction: {}", dir),
+    }
+
+    Ok(())
+}
+
+#[cfg(all(target_arch = "aarch64", feature = "xen"))]
 fn run_xen(guest_config: XenGuestConfig, cfg: Config) -> Result<ExitState> {
-    use devices::XenIrqChip;
     use hypervisor::xen::Xen;
-    use hypervisor::xen::XenVm;
     use hypervisor::xen::XenIoreqServer;
 
+    // Create the MMIO bus and a simple virtio-rng device
+    let mmio_bus = Bus::new(BusType::Mmio);
+
+    info!("Initializing Xen device backend interface for domain {}",
+        guest_config.domid);
     let xen = Xen::new()
         .context("failed to initialize Xen interface")?;
 
@@ -1986,11 +2057,19 @@ fn run_xen(guest_config: XenGuestConfig, cfg: Config) -> Result<ExitState> {
             device.region.base,
             device.region.size,
         )?;
+
+        info!(
+            "Registered MMIO range for Xen IOREQ server - base: {} size: {}",
+            device.region.base,
+            device.region.size
+        );
     }
 
     // TODO: Running internal loop that process guest MMIO accesses
     // Integrate the runtime loop into run_vm()/run_control() if feasible
-    ioreq_server.run_event_loop(&xen)?;
+    ioreq_server.run_event_loop(&xen, |req| {
+        handle_ioreq(&mmio_bus, req)
+    })?;
 
 // TODO: This code is left disabled for future restructuring since it's a common
 // sequence for all hypervisors. Determine if structures created here

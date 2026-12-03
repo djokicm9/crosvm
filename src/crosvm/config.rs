@@ -1001,6 +1001,7 @@ impl Default for Config {
 }
 
 pub fn validate_config(cfg: &mut Config) -> std::result::Result<(), String> {
+    #[cfg(not(feature = "xen"))]
     if cfg.executable_path.is_none() {
         return Err("Executable is not specified".to_string());
     }
