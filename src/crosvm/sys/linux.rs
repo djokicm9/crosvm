@@ -1959,7 +1959,6 @@ fn run_kvm(device_path: Option<&Path>, cfg: Config, components: VmComponents) ->
 
 #[cfg(all(target_arch = "aarch64", feature = "xen"))]
 fn handle_ioreq(mmio_bus: &Bus, req: &mut ioreq_t) -> Result<()> {
-    let mut data = req.data.to_le_bytes();
     let size = req.size as usize;
     // Using local, casted variants of constants due to binding generation mismatch
     const IOREQ_READ_U8: u8 = IOREQ_READ as u8;
@@ -1994,15 +1993,18 @@ fn handle_ioreq(mmio_bus: &Bus, req: &mut ioreq_t) -> Result<()> {
 
     match req.dir() {
         IOREQ_READ_U8 => {
-            info!(
-                "MMIO read: addr={:#x}, size={}",
-                req.addr,
-                req.size
-            );
+            let mut data = [0u8; 8];
             mmio_bus.read(req.addr, &mut data[..size]);
             req.data = u64::from_le_bytes(data);
+            info!(
+                "MMIO read: addr={:#x}, size={}, value={:#x}",
+                req.addr,
+                req.size,
+                req.data
+            );
         }
         IOREQ_WRITE_U8 => {
+            let mut data = req.data.to_le_bytes();
             info!(
                 "MMIO write: addr={:#x}, size={}, value={:#x}",
                 req.addr,
@@ -2020,10 +2022,21 @@ fn handle_ioreq(mmio_bus: &Bus, req: &mut ioreq_t) -> Result<()> {
 #[cfg(all(target_arch = "aarch64", feature = "xen"))]
 fn run_xen(guest_config: XenGuestConfig, cfg: Config) -> Result<ExitState> {
     use hypervisor::xen::Xen;
+    use hypervisor::xen::XenVm;
     use hypervisor::xen::XenIoreqServer;
+    use hypervisor::xen::XenGuestMemory;
+    use hypervisor::xen::XenGuestMemoryRegion;
+    use hypervisor::xen::XenMappingOwner;
+    use vm_memory::MemoryRegion;
+    use devices::VirtioMmioDevice;
+    use device_virtio_rng::VirtioRngModule;
+    use resources::SystemAllocatorConfig;
 
-    // Create the MMIO bus and a simple virtio-rng device
-    let mmio_bus = Bus::new(BusType::Mmio);
+    // TODO: Guest memory layout is currently hardcoded. Obtain the guest memory
+    // layout via xenstore and domain info interface.
+    const GUEST_RAM_BASE: u64 = 0x4000_0000;
+    const GUEST_RAM_SIZE: u64 = 128 * 1024 * 1024;
+    const PAGE_SHIFT: u32 = 12;
 
     info!("Initializing Xen device backend interface for domain {}",
         guest_config.domid);
@@ -2064,6 +2077,86 @@ fn run_xen(guest_config: XenGuestConfig, cfg: Config) -> Result<ExitState> {
             device.region.size
         );
     }
+
+    // Guest memory layout is created and managed by Xen
+    // crosvm only maps the existing guest memory into its own space
+    let mut guest_memory = XenGuestMemory::new(&xen, guest_config.domid);
+
+    guest_memory.map_guest_ram(GUEST_RAM_BASE, GUEST_RAM_SIZE)?;
+
+    let mut regions = Vec::new();
+
+    for xen_region in guest_memory.regions() {
+        // Xen-specific owner retains the foreign mapping and unmaps it on Drop.
+        let owner = Arc::new(XenMappingOwner::new(
+            xen.foreign_memory_handle(),
+            xen_region.host_addr(),
+            (xen_region.size() >> PAGE_SHIFT) as usize,
+        ));
+
+        let mapping = MemoryMapping::from_external(
+            xen_region.host_addr(),
+            xen_region.size() as usize,
+            owner,
+        )?;
+
+        let region = MemoryRegion::new_from_external(
+            mapping,
+            GuestAddress(xen_region.guest_base()),
+        );
+
+        regions.push(region);
+    }
+
+    // Create stubbed Xen VM. This is only needed for virtio device creation.
+    // VM structure won't be used for VM memory handling in Xen case
+    // (externally mapped)
+    let xen_vm = XenVm::new(&xen)?;
+
+    // Create virtio-rng module
+    // Note that most of the arguments are stubbed, since these won't
+    // be used for the device backend functinallity due to externally mapped
+    // memory
+    let rng = VirtioRngModule.create(&mut VirtioDeviceArgs {
+        vm: &xen_vm,
+        resources: &mut SystemAllocator::new(
+            SystemAllocatorConfig {
+                io: None,
+                low_mmio: AddressRange::empty(),
+                high_mmio: AddressRange::empty(),
+                platform_mmio: None,
+                first_irq: 0,
+            },
+            None,
+            &[],
+        )?,
+        add_control_tube: &mut |_| {},
+        protection_type: ProtectionType::Unprotected,
+        jail_config: None,
+        worker_process_pids: &mut BTreeSet::new(),
+    })?;
+
+    let guest_memory = GuestMemory::from_regions(regions)?;
+
+    // Create the virtio-mmio transport using the Xen-backed guest memory.
+    let virtio_mmio = VirtioMmioDevice::new(
+        guest_memory.clone(),
+        rng,
+        false,
+    )?;
+
+    // Insert the transport into the MMIO bus.
+    let device_config = guest_config.devices.first()
+        .ok_or_else(|| anyhow!("No virtio device configured"))?;
+
+    // Create the MMIO bus and insert previously created device
+    let mmio_bus = Bus::new(BusType::Mmio);
+
+    mmio_bus.insert(
+        Arc::new(Mutex::new(virtio_mmio)),
+        device_config.region.base,
+        device_config.region.size,
+    )?;
 
     // TODO: Running internal loop that process guest MMIO accesses
     // Integrate the runtime loop into run_vm()/run_control() if feasible

@@ -5,7 +5,9 @@
 //! The mmap module provides a safe interface to mmap memory and ensures unmap is called when the
 //! mmap object leaves scope.
 
+use std::ptr::NonNull;
 use std::ptr::null_mut;
+use std::sync::Arc;
 
 use libc::c_int;
 use libc::PROT_READ;
@@ -104,10 +106,20 @@ impl dyn MappedRegion {
 
 /// Wraps an anonymous shared memory mapping in the current process. Provides
 /// RAII semantics including munmap when no longer needed.
-#[derive(Debug)]
 pub struct MemoryMapping {
     addr: *mut u8,
     size: usize,
+    external_owner: Option<Arc<dyn Send + Sync>>,
+}
+
+impl std::fmt::Debug for MemoryMapping {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryMapping")
+            .field("addr", &self.addr)
+            .field("size", &self.size)
+            .field("external", &self.external_owner.is_some())
+            .finish()
+    }
 }
 
 // SAFETY:
@@ -143,6 +155,22 @@ impl MemoryMapping {
         // This is safe because we are creating an anonymous mapping in a place not already used by
         // any other area in this process.
         unsafe { MemoryMapping::try_mmap(None, size, align, prot.into(), None) }
+    }
+
+    pub fn from_external(
+        addr: NonNull<u8>,
+        size: usize,
+        owner: Arc<dyn Send + Sync>,
+    ) -> Result<Self> {
+        if size == 0 {
+            return Err(Error::InvalidArgument);
+        }
+
+        Ok(Self {
+            addr: addr.as_ptr(),
+            size,
+            external_owner: Some(owner),
+        })
     }
 
     /// Maps the first `size` bytes of the given `fd` as read/write.
@@ -389,7 +417,8 @@ impl MemoryMapping {
 
         Ok(MemoryMapping {
             addr: addr as *mut u8,
-            size,
+            size: size,
+            external_owner: None,
         })
     }
 
@@ -629,11 +658,13 @@ unsafe impl MappedRegion for MemoryMapping {
 
 impl Drop for MemoryMapping {
     fn drop(&mut self) {
-        // SAFETY:
-        // This is safe because we mmap the area at addr ourselves, and nobody
-        // else is holding a reference to it.
-        unsafe {
-            libc::munmap(self.addr as *mut libc::c_void, self.size);
+        if self.external_owner.is_none() {
+            // SAFETY:
+            // This is safe because we mmap the area at addr ourselves, and nobody
+            // else is holding a reference to it.
+            unsafe {
+                libc::munmap(self.addr as *mut libc::c_void, self.size);
+            }
         }
     }
 }

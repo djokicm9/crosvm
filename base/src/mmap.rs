@@ -6,11 +6,13 @@ use std::cmp::min;
 use std::fs::File;
 use std::io;
 use std::mem::size_of;
+use std::ptr::NonNull;
 use std::ptr::copy_nonoverlapping;
 use std::ptr::read_unaligned;
 use std::ptr::read_volatile;
 use std::ptr::write_unaligned;
 use std::ptr::write_volatile;
+use std::sync::Arc;
 use std::sync::atomic::fence;
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
@@ -200,6 +202,20 @@ unsafe fn flush_one(_addr: *const u8) -> Result<()> {
 }
 
 impl MemoryMapping {
+    #[cfg(target_os = "linux")]
+    pub fn from_external(
+        addr: NonNull<u8>,
+        size: usize,
+        owner: Arc<dyn Send + Sync>,
+    ) -> Result<Self> {
+        let mapping = PlatformMmap::from_external(addr, size, owner)?;
+
+        Ok(Self {
+            mapping,
+            _file_descriptor: None,
+        })
+    }
+
     pub fn write_slice(&self, buf: &[u8], offset: usize) -> Result<usize> {
         match self.mapping.size().checked_sub(offset) {
             Some(size_past_offset) => {

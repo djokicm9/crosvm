@@ -240,14 +240,18 @@ impl VhostUserFrontend {
     fn set_mem_table(&mut self, mem: &GuestMemory) -> Result<()> {
         let regions: Vec<_> = mem
             .regions()
-            .map(|region| VhostUserMemoryRegionInfo {
+        .filter_map(|region| {
+            let mmap_handle = region.shm.as_raw_descriptor()?;
+
+            Some(VhostUserMemoryRegionInfo {
                 guest_phys_addr: region.guest_addr.0,
                 memory_size: region.size as u64,
                 userspace_addr: region.host_addr as u64,
                 mmap_offset: region.shm_offset,
-                mmap_handle: region.shm.as_raw_descriptor(),
+                mmap_handle,
             })
-            .collect();
+        })
+        .collect();
 
         self.backend_client
             .set_mem_table(regions.as_slice())

@@ -8,6 +8,9 @@ mod x86_64;
 mod aarch64;
 pub mod xen_sys;
 use xen_sys::*;
+mod guest_memory;
+pub use guest_memory::XenGuestMemory;
+pub use guest_memory::XenGuestMemoryRegion;
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -259,10 +262,54 @@ impl XenIoreqServer {
     }
 }
 
+pub struct XenForeignMemoryHandle(NonNull<xenforeignmemory_handle>);
+
+impl Drop for XenForeignMemoryHandle {
+    fn drop(&mut self) {
+        unsafe {
+            xenforeignmemory_close(self.0.as_ptr());
+        }
+    }
+}
+
+pub struct XenMappingOwner {
+    xfh: Arc<XenForeignMemoryHandle>,
+    addr: NonNull<u8>,
+    size: usize,
+}
+
+// SAFETY:
+// The mapping address is only used for unmapping in Drop.
+// The mapping remains alive as long as this owner is retained.
+unsafe impl Send for XenMappingOwner {}
+unsafe impl Sync for XenMappingOwner {}
+
+impl XenMappingOwner {
+    pub fn new(
+        xfh: Arc<XenForeignMemoryHandle>,
+        addr: NonNull<u8>,
+        size: usize,
+    ) -> Self {
+        Self { xfh, addr, size }
+    }
+}
+
+impl Drop for XenMappingOwner {
+    fn drop(&mut self) {
+        unsafe {
+            xenforeignmemory_unmap(
+                self.xfh.0.as_ptr(),
+                self.addr.as_ptr().cast(),
+                self.size,
+            );
+        }
+    }
+}
+
 pub struct Xen {
     xch: NonNull<xc_interface>,
     xdh: NonNull<xendevicemodel_handle>,
-    xfh: NonNull<xenforeignmemory_handle>,
+    xfh: Arc<XenForeignMemoryHandle>,
     xeh: NonNull<xenevtchn_handle>,
 }
 
@@ -304,8 +351,10 @@ impl Xen {
             )
         };
 
-        let xfh = NonNull::new(xfh)
-            .ok_or_else(|| base::Error::new(libc::ENODEV))?;
+        let xfh = Arc::new(XenForeignMemoryHandle(
+            NonNull::new(xfh)
+                .ok_or_else(|| base::Error::new(libc::ENODEV))?,
+        ));
 
         let xeh = unsafe {
             xenevtchn_open(
@@ -347,7 +396,7 @@ impl Xen {
 
         let resource = unsafe {
             xenforeignmemory_map_resource(
-                self.xfh.as_ptr(),
+                self.xfh.0.as_ptr(),
                 domid,
                 XENMEM_resource_ioreq_server,
                 ioreq_server.server_id as u32,
@@ -407,6 +456,10 @@ impl Xen {
 
         Ok(())
     }
+
+    pub fn foreign_memory_handle(&self) -> Arc<XenForeignMemoryHandle> {
+        Arc::clone(&self.xfh)
+    }
 }
 
 impl Drop for Xen {
@@ -416,7 +469,6 @@ impl Drop for Xen {
         // and is owned by this Xen instance.
         unsafe {
             xenevtchn_close(self.xeh.as_ptr());
-            xenforeignmemory_close(self.xfh.as_ptr());
             xendevicemodel_close(self.xdh.as_ptr());
             xc_interface_close(self.xch.as_ptr());
         }
@@ -451,45 +503,15 @@ struct XenVmCaps {
 /// A wrapper around creating and using a XEN VM.
 pub struct XenVm {
     xen: Xen,
-    domid: domid_t,
-    ioreq_server: XenIoreqServer,
     // Keep before guest_mem and mem_regions: the VM fd must close before memory is unmapped.
     vm: SafeDescriptor,
-    guest_mem: GuestMemory,
-    mem_regions: Mutex<BTreeMap<MemSlot, Box<dyn MappedRegion>>>,
-    /// A min heap of MemSlot numbers that were used and then removed and can now be re-used
-    mem_slot_gaps: Mutex<BinaryHeap<Reverse<MemSlot>>>,
-    caps: XenVmCaps,
-    force_disable_readonly_mem: bool,
 }
 
 impl XenVm {
     /// Constructs a new `XenVm` using the given `Xen` instance.
-    pub fn new(xen: &Xen, domid: domid_t, guest_mem: GuestMemory, cfg: Config) -> Result<XenVm> {
-        // SAFETY:
-        // Safe because we know xen is a real xen fd as this module is the only one that can make
-        // Xen objects.
-        let ret = 0;
-        if ret < 0 {
-            return errno_result();
-        }
-        // SAFETY:
-        // Safe because we verify that ret is valid and we own the fd.
-        let vm_descriptor = unsafe { SafeDescriptor::from_raw_descriptor(ret) };
-        let ioreq_server = XenIoreqServer::new(&xen, domid)?;
-        let vm = XenVm {
-            xen: xen.try_clone()?,
-            domid: domid,
-            ioreq_server: ioreq_server,
-            vm: vm_descriptor,
-            guest_mem,
-            mem_regions: Default::default(),
-            mem_slot_gaps: Default::default(),
-            caps: Default::default(),
-            force_disable_readonly_mem: cfg.force_disable_readonly_mem,
-        };
+    pub fn new(xen: &Xen) -> Result<XenVm> {
 
-        Ok(vm)
+        Ok(XenVm {vm: unsafe { SafeDescriptor::from_raw_descriptor(0) }, xen: xen.try_clone()?})
     }
 }
 
@@ -511,7 +533,7 @@ impl Vm for XenVm {
     }
 
     fn get_memory(&self) -> &GuestMemory {
-        &self.guest_mem
+        unimplemented!()
     }
 
     fn add_memory_region(

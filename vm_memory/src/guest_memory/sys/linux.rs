@@ -10,6 +10,7 @@ use base::MappedRegion;
 use base::SharedMemory;
 use bitflags::bitflags;
 
+use crate::BackingObject;
 use crate::Error;
 use crate::FileBackedMappingParameters;
 use crate::GuestAddress;
@@ -46,21 +47,39 @@ impl GuestMemory {
     ///
     /// This feature is only available on Unix, where a MemoryMapping can remove a mapped range.
     pub fn remove_range(&self, addr: GuestAddress, count: u64) -> Result<()> {
+        let region = self
+            .regions
+            .iter()
+            .find(|region| region.contains_range(addr, count))
+            .ok_or(Error::InvalidGuestRange(addr, count))?;
+
+        if matches!(region.shared_obj, BackingObject::External) {
+            return std::result::Result::Ok(());
+        }
         // TODO: It is likely we could use fallocate for everything because, in the kernel,
         // MADV_REMOVE mostly just delegates to FALLOC_FL_PUNCH_HOLE internally.
         if self.use_punchhole_locked() {
-            let region = self
-                .regions
-                .iter()
-                .find(|region| region.contains_range(addr, count))
-                .ok_or(Error::InvalidGuestRange(addr, count))?;
-            base::sys::linux::fallocate(
-                &region.shared_obj,
-                base::sys::linux::FallocateMode::PunchHole,
-                region.obj_offset + addr.offset_from(region.guest_base),
-                count,
-            )
-            .map_err(Error::PunchHole)
+            match &region.shared_obj {
+                BackingObject::Shm(shm) => {
+                    base::sys::linux::fallocate(
+                        shm.as_ref(),
+                        base::sys::linux::FallocateMode::PunchHole,
+                        region.obj_offset + addr.offset_from(region.guest_base),
+                        count,
+                    )
+                    .map_err(Error::PunchHole)
+                }
+                BackingObject::File(file) => {
+                    base::sys::linux::fallocate(
+                        file.as_ref(),
+                        base::sys::linux::FallocateMode::PunchHole,
+                        region.obj_offset + addr.offset_from(region.guest_base),
+                        count,
+                    )
+                    .map_err(Error::PunchHole)
+                }
+                BackingObject::External => unreachable!(),
+            }
         } else {
             let (mapping, offset, _) = self.find_region(addr)?;
             mapping
@@ -133,11 +152,22 @@ impl MemoryRegion {
     /// For example, if there were three bytes and the second byte was a hole, the return would be
     /// `[1..2]` (in practice these are probably always at least page sized).
     pub(crate) fn find_data_ranges(&self) -> anyhow::Result<Vec<std::ops::Range<usize>>> {
-        FileDataIterator::new(
-            &self.shared_obj,
-            self.obj_offset,
-            u64::try_from(self.mapping.size()).unwrap(),
-        )
+        if matches!(self.shared_obj, BackingObject::External) {
+            // External memory is owned and managed outside crosvm.
+            return Ok(vec![0..self.mapping.size()]);
+        }
+
+        let size = u64::try_from(self.mapping.size()).unwrap();
+
+        let ranges = match &self.shared_obj {
+            BackingObject::Shm(shm) =>
+                FileDataIterator::new(shm.as_ref(), self.obj_offset, size),
+            BackingObject::File(file) =>
+                FileDataIterator::new(file.as_ref(), self.obj_offset, size),
+            BackingObject::External => unreachable!(),
+        };
+
+        ranges
         .map(|range| {
             let range = range?;
             // Convert from file offsets to mmap offsets.

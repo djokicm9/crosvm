@@ -75,6 +75,8 @@ pub enum Error {
     MemoryRegionOverlap,
     #[error("memory region size {0} is too large")]
     MemoryRegionTooLarge(u128),
+    #[error("Memory region has no backing file descriptor")]
+    NoBackingDescriptor,
     #[error("punch hole failed {0}")]
     PunchHole(#[source] base::Error),
     #[error("incomplete read of {completed} instead of {expected} bytes")]
@@ -94,22 +96,23 @@ pub type Result<T> = result::Result<T, Error>;
 pub enum BackingObject {
     Shm(Arc<SharedMemory>),
     File(Arc<File>),
+    External,
 }
 
-impl AsRawDescriptor for BackingObject {
-    fn as_raw_descriptor(&self) -> RawDescriptor {
+impl BackingObject {
+    pub fn as_raw_descriptor(&self) -> Option<RawDescriptor> {
         match self {
-            Self::Shm(shm) => shm.as_raw_descriptor(),
-            Self::File(f) => f.as_raw_descriptor(),
+            Self::Shm(shm) => Some(shm.as_raw_descriptor()),
+            Self::File(file) => Some(file.as_raw_descriptor()),
+            Self::External => None,
         }
     }
-}
 
-impl AsRef<dyn AsRawDescriptor + Sync + Send> for BackingObject {
-    fn as_ref(&self) -> &(dyn AsRawDescriptor + Sync + Send + 'static) {
+    pub fn as_descriptor(&self) -> Option<&(dyn AsRawDescriptor + Sync + Send)> {
         match self {
-            BackingObject::Shm(shm) => shm.as_ref(),
-            BackingObject::File(f) => f.as_ref(),
+            Self::Shm(shm) => Some(shm.as_ref()),
+            Self::File(file) => Some(file.as_ref()),
+            Self::External => None,
         }
     }
 }
@@ -260,6 +263,19 @@ impl MemoryRegion {
         })
     }
 
+    pub fn new_from_external(
+        mapping: MemoryMapping,
+        guest_base: GuestAddress,
+    ) -> Self {
+        MemoryRegion {
+            mapping,
+            guest_base,
+            shared_obj: BackingObject::External,
+            obj_offset: 0,
+            options: Default::default(),
+        }
+    }
+
     fn start(&self) -> GuestAddress {
         self.guest_base
     }
@@ -297,7 +313,7 @@ impl AsRawDescriptors for GuestMemory {
     fn as_raw_descriptors(&self) -> Vec<RawDescriptor> {
         self.regions
             .iter()
-            .map(|r| r.shared_obj.as_raw_descriptor())
+            .filter_map(|r| r.shared_obj.as_raw_descriptor())
             .collect()
     }
 }
@@ -887,7 +903,11 @@ impl GuestMemory {
             .iter()
             .find(|region| region.contains(guest_addr))
             .ok_or(Error::InvalidGuestAddress(guest_addr))
-            .map(|region| region.shared_obj.as_ref())
+            .and_then(|region| {
+                region.shared_obj
+                    .as_descriptor()
+                    .ok_or(Error::NoBackingDescriptor)
+            })
     }
 
     /// Returns the region that contains the memory at `offset` from the base of guest memory.
@@ -956,11 +976,16 @@ impl GuestMemory {
             .iter()
             .find(|region| region.contains(guest_addr))
             .ok_or(Error::InvalidGuestAddress(guest_addr))
-            .map(|region| {
-                (
-                    region.shared_obj.as_ref(),
+            .and_then(|region| {
+                let descriptor = region
+                    .shared_obj
+                    .as_descriptor()
+                    .ok_or(Error::NoBackingDescriptor)?;
+
+                Ok((
+                    descriptor,
                     region.obj_offset + guest_addr.offset_from(region.start()),
-                )
+                ))
             })
     }
 
