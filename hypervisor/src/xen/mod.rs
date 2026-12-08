@@ -190,58 +190,119 @@ impl XenIoreqServer {
     pub fn run_event_loop<F>(
         &mut self,
         xen: &Xen,
+        irq_event_fd: RawDescriptor,
+        guest_irq: u32,
         mut handle_ioreq: F,
     ) -> anyhow::Result<()>
     where
         F: FnMut(&mut ioreq) -> anyhow::Result<()>
     {
+        let mut fds = [
+            libc::pollfd {
+                fd: xen.event_channel_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: irq_event_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
         loop {
             info!("Running Xen IOREQ server event processing...");
             // Wait for a notification from Xen.
-            let port = xen.wait_event_channel()?;
 
-            info!(
-                "Received event-channel notification: port={}, bound ports={:?}",
-                port, self.evtchn_ports
-            );
+            let ret = unsafe {
+                libc::poll(
+                    fds.as_mut_ptr(),
+                    fds.len() as libc::nfds_t,
+                    -1,
+                )
+            };
 
-            // Find the vCPU associated with this local event-channel port.
-            let vcpu_id = self
-                .evtchn_ports
-                .iter()
-                .position(|&p| p == port)
-                .ok_or_else(|| base::Error::new(libc::EINVAL))?;
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
 
-            // Get the corresponding IOREQ entry from the shared page.
-            let ioreq = self.get_vcpu_ioreq_mut(vcpu_id)?;
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
 
-            info!(
-                "IOREQ received: vcpu={}, port={}, state={}, expected_ready={}",
-                vcpu_id,
-                port,
-                ioreq.state(),
-                STATE_IOREQ_READY
-            );
-
-            // Xen should have submitted a request.
-            if ioreq.state() != STATE_IOREQ_READY as u8 {
-                xen.unmask_event_channel(port)?;
-                continue;
+                return Err(err.into());
             }
 
-            // Mark the request as being processed.
-            ioreq.set_state(STATE_IOREQ_INPROCESS as u8);
+            // Handle virtio interrupt.
+            if fds[1].revents & libc::POLLIN != 0 {
+                let mut count: u64 = 0;
+                info!("Virtio IRQ eventfd readable");
+                let ret = unsafe {
+                    libc::read(
+                        irq_event_fd,
+                        &mut count as *mut u64 as *mut libc::c_void,
+                        std::mem::size_of::<u64>(),
+                    )
+                };
 
-            // Delegate MMIO handling to crosvm.
-            handle_ioreq(ioreq)?;
+                if ret != std::mem::size_of::<u64>() as isize {
+                    return Err(std::io::Error::last_os_error().into());
+                }
 
-            ioreq.set_state(STATE_IORESP_READY as u8);
+                info!("Injecting virtio IRQ: domid={}, irq={}", self.domid, guest_irq);
+                xen.set_irq_level(self.domid, guest_irq, 1)?;
+            }
 
-            // Notify Xen that the response is ready.
-            xen.notify_event_channel(port)?;
+            // Handle Xen IOREQ notification.
+            if fds[0].revents & libc::POLLIN != 0 {
 
-            // Allow subsequent notifications on this event channel.
-            xen.unmask_event_channel(port)?;
+                let port = xen.wait_event_channel()?;
+
+                info!(
+                    "Received event-channel notification: port={}, bound ports={:?}",
+                    port, self.evtchn_ports
+                );
+
+                // Find the vCPU associated with this local event-channel port.
+                let vcpu_id = self
+                    .evtchn_ports
+                    .iter()
+                    .position(|&p| p == port)
+                    .ok_or_else(|| base::Error::new(libc::EINVAL))?;
+
+                // Get the corresponding IOREQ entry from the shared page.
+                let ioreq = self.get_vcpu_ioreq_mut(vcpu_id)?;
+
+                info!(
+                    "IOREQ received: vcpu={}, port={}, state={}, expected_ready={}",
+                    vcpu_id,
+                    port,
+                    ioreq.state(),
+                    STATE_IOREQ_READY
+                );
+
+                // Xen should have submitted a request.
+                if ioreq.state() != STATE_IOREQ_READY as u8 {
+                    xen.unmask_event_channel(port)?;
+                    continue;
+                }
+
+                // Mark the request as being processed.
+                ioreq.set_state(STATE_IOREQ_INPROCESS as u8);
+
+                // Delegate MMIO handling to crosvm.
+                handle_ioreq(ioreq)?;
+
+                ioreq.set_state(STATE_IORESP_READY as u8);
+
+                // Notify Xen that the response is ready.
+                xen.notify_event_channel(port)?;
+
+                // Allow subsequent notifications on this event channel.
+                xen.unmask_event_channel(port)?;
+            }
+
+            fds[0].revents = 0;
+            fds[1].revents = 0;
         }
     }
 
@@ -459,6 +520,37 @@ impl Xen {
 
     pub fn foreign_memory_handle(&self) -> Arc<XenForeignMemoryHandle> {
         Arc::clone(&self.xfh)
+    }
+
+    pub fn set_irq_level(
+        &self,
+        domid: u16,
+        irq: u32,
+        level: u32,
+    ) -> anyhow::Result<()> {
+        let ret = unsafe {
+            xendevicemodel_set_irq_level(
+                self.xdh.as_ptr(),
+                domid,
+                irq,
+                level,
+            )
+        };
+
+        if ret < 0 {
+            return Err(anyhow::anyhow!(
+                "xendevicemodel_set_irq_level failed: {}",
+                ret
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub fn event_channel_fd(&self) -> RawDescriptor {
+        unsafe {
+            xenevtchn_fd(self.xeh.as_ptr())
+        }
     }
 }
 

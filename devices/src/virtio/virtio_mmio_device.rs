@@ -61,6 +61,9 @@ pub struct VirtioMmioDevice {
     mmio_base: u64,
     irq_num: u32,
     config_generation: u32,
+    // signal queue events directly on QUEUE_NOTIFY writes
+    // instead of relying on ioevent registration.
+    use_queue_evt_signal: bool,
 }
 
 impl VirtioMmioDevice {
@@ -96,8 +99,21 @@ impl VirtioMmioDevice {
             mmio_base: 0,
             irq_num: 0,
             config_generation: 0,
+            use_queue_evt_signal: false,
         })
     }
+
+    /// Constructs a new MMIO transport that signals queue notification events directly.
+    pub fn new_with_queue_evt_signal(
+        mem: GuestMemory,
+        device: Box<dyn VirtioDevice>,
+        async_intr_status: bool,
+    ) -> Result<Self> {
+        let mut mmio_device = Self::new(mem, device, async_intr_status)?;
+        mmio_device.use_queue_evt_signal = true;
+        Ok(mmio_device)
+    }
+
     pub fn ioevents(&self) -> Vec<(&Event, u64, Datamatch)> {
         self.queue_evts
             .iter()
@@ -300,7 +316,19 @@ impl VirtioMmioDevice {
                 info.offset,
             ),
             VIRTIO_MMIO_QUEUE_READY => self.with_queue_mut(|q| q.set_ready(val == 1)),
-            VIRTIO_MMIO_QUEUE_NOTIFY => {} // Handled with ioevents.
+            VIRTIO_MMIO_QUEUE_NOTIFY => {
+                if self.use_queue_evt_signal {
+                    let queue_index = val as usize;
+
+                    if let Some(queue_evt) = self.queue_evts.get(queue_index) {
+                        if let Err(e) = queue_evt.signal() {
+                            error!("Failed to signal virtio queue {}: {}", queue_index, e);
+                        }
+                    } else {
+                        warn!("Invalid virtio queue notification: {}", queue_index);
+                    }
+                }
+            }
             VIRTIO_MMIO_INTERRUPT_ACK => {
                 if let Some(interrupt) = &self.interrupt {
                     interrupt.clear_interrupt_status_bits(val as u8)

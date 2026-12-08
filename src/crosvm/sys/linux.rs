@@ -2031,12 +2031,16 @@ fn run_xen(guest_config: XenGuestConfig, cfg: Config) -> Result<ExitState> {
     use devices::VirtioMmioDevice;
     use device_virtio_rng::VirtioRngModule;
     use resources::SystemAllocatorConfig;
+    use devices::IrqEdgeEvent;
 
     // TODO: Guest memory layout is currently hardcoded. Obtain the guest memory
     // layout via xenstore and domain info interface.
     const GUEST_RAM_BASE: u64 = 0x4000_0000;
     const GUEST_RAM_SIZE: u64 = 128 * 1024 * 1024;
     const PAGE_SHIFT: u32 = 12;
+    // TODO: Guest device SPI is currently hardcoded. Obtain the guest device
+    // SPI via xenstore interface
+    const GUEST_DEVICE_SPI: u32 = 80;
 
     info!("Initializing Xen device backend interface for domain {}",
         guest_config.domid);
@@ -2139,11 +2143,14 @@ fn run_xen(guest_config: XenGuestConfig, cfg: Config) -> Result<ExitState> {
     let guest_memory = GuestMemory::from_regions(regions)?;
 
     // Create the virtio-mmio transport using the Xen-backed guest memory.
-    let virtio_mmio = VirtioMmioDevice::new(
+    let mut virtio_mmio_device = VirtioMmioDevice::new_with_queue_evt_signal(
         guest_memory.clone(),
         rng,
         false,
     )?;
+    
+    let irq_evt = IrqEdgeEvent::new()?;
+    virtio_mmio_device.assign_irq(&irq_evt, GUEST_DEVICE_SPI);
 
     // Insert the transport into the MMIO bus.
     let device_config = guest_config.devices.first()
@@ -2153,16 +2160,19 @@ fn run_xen(guest_config: XenGuestConfig, cfg: Config) -> Result<ExitState> {
     let mmio_bus = Bus::new(BusType::Mmio);
 
     mmio_bus.insert(
-        Arc::new(Mutex::new(virtio_mmio)),
+        Arc::new(Mutex::new(virtio_mmio_device)),
         device_config.region.base,
         device_config.region.size,
     )?;
 
     // TODO: Running internal loop that process guest MMIO accesses
     // Integrate the runtime loop into run_vm()/run_control() if feasible
-    ioreq_server.run_event_loop(&xen, |req| {
-        handle_ioreq(&mmio_bus, req)
-    })?;
+    ioreq_server.run_event_loop(
+        &xen,
+        irq_evt.as_raw_descriptors()[0],
+        GUEST_DEVICE_SPI,
+        |req| handle_ioreq(&mmio_bus, req),
+    )?;
 
 // TODO: This code is left disabled for future restructuring since it's a common
 // sequence for all hypervisors. Determine if structures created here
