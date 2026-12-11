@@ -190,25 +190,29 @@ impl XenIoreqServer {
     pub fn run_event_loop<F>(
         &mut self,
         xen: &Xen,
-        irq_event_fd: RawDescriptor,
-        guest_irq: u32,
+        irq_events: &[(RawDescriptor, u32)],
         mut handle_ioreq: F,
     ) -> anyhow::Result<()>
     where
         F: FnMut(&mut ioreq) -> anyhow::Result<()>
     {
-        let mut fds = [
-            libc::pollfd {
-                fd: xen.event_channel_fd(),
+        // First FD is the Xen event channel.
+        // Remaining FDs are virtio IRQ eventfds.
+        let mut fds = Vec::with_capacity(1 + irq_events.len());
+
+        fds.push(libc::pollfd {
+            fd: xen.event_channel_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+
+        for (irq_fd, _) in irq_events {
+            fds.push(libc::pollfd {
+                fd: *irq_fd,
                 events: libc::POLLIN,
                 revents: 0,
-            },
-            libc::pollfd {
-                fd: irq_event_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+            });
+        }
 
         loop {
             info!("Running Xen IOREQ server event processing...");
@@ -232,24 +236,38 @@ impl XenIoreqServer {
                 return Err(err.into());
             }
 
-            // Handle virtio interrupt.
-            if fds[1].revents & libc::POLLIN != 0 {
-                let mut count: u64 = 0;
-                info!("Virtio IRQ eventfd readable");
-                let ret = unsafe {
-                    libc::read(
-                        irq_event_fd,
-                        &mut count as *mut u64 as *mut libc::c_void,
-                        std::mem::size_of::<u64>(),
-                    )
-                };
+            // Handle virtio interrupts.
+            for (index, (irq_fd, guest_irq)) in irq_events.iter().enumerate() {
+                let fd_index = index + 1;
 
-                if ret != std::mem::size_of::<u64>() as isize {
-                    return Err(std::io::Error::last_os_error().into());
+                if fds[fd_index].revents & libc::POLLIN != 0 {
+                    let mut count: u64 = 0;
+
+                    info!(
+                        "Virtio IRQ eventfd readable: irq={}",
+                        guest_irq
+                    );
+
+                    let ret = unsafe {
+                        libc::read(
+                            *irq_fd,
+                            &mut count as *mut u64 as *mut libc::c_void,
+                            std::mem::size_of::<u64>(),
+                        )
+                    };
+
+                    if ret != std::mem::size_of::<u64>() as isize {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+
+                    info!(
+                        "Injecting virtio IRQ: domid={}, irq={}",
+                        self.domid,
+                        guest_irq
+                    );
+
+                    xen.set_irq_level(self.domid, *guest_irq, 1)?;
                 }
-
-                info!("Injecting virtio IRQ: domid={}, irq={}", self.domid, guest_irq);
-                xen.set_irq_level(self.domid, guest_irq, 1)?;
             }
 
             // Handle Xen IOREQ notification.
@@ -301,8 +319,9 @@ impl XenIoreqServer {
                 xen.unmask_event_channel(port)?;
             }
 
-            fds[0].revents = 0;
-            fds[1].revents = 0;
+            for fd in &mut fds {
+                fd.revents = 0;
+            }
         }
     }
 

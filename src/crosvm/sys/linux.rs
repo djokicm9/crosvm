@@ -2021,6 +2021,7 @@ fn handle_ioreq(mmio_bus: &Bus, req: &mut ioreq_t) -> Result<()> {
 
 #[cfg(all(target_arch = "aarch64", feature = "xen"))]
 fn run_xen(guest_config: XenGuestConfig, cfg: Config) -> Result<ExitState> {
+    use crate::crosvm::sys::config::XenDeviceType;
     use hypervisor::xen::Xen;
     use hypervisor::xen::XenVm;
     use hypervisor::xen::XenIoreqServer;
@@ -2032,16 +2033,18 @@ fn run_xen(guest_config: XenGuestConfig, cfg: Config) -> Result<ExitState> {
     use device_virtio_rng::VirtioRngModule;
     use resources::SystemAllocatorConfig;
     use devices::IrqEdgeEvent;
+    use device_virtio_net::NetParameters;
+    use device_virtio_net::NetParametersMode;
 
     // TODO: Guest memory layout is currently hardcoded. Obtain the guest memory
     // layout via xenstore and domain info interface.
     const GUEST_RAM_BASE: u64 = 0x4000_0000;
     const GUEST_RAM_SIZE: u64 = 128 * 1024 * 1024;
     const PAGE_SHIFT: u32 = 12;
-    // TODO: Guest device SPI is currently hardcoded. Obtain the guest device
-    // SPI via xenstore interface
-    const GUEST_DEVICE_SPI: u32 = 80;
 
+    // TODO: Guest domain ID and device properties (IRQ, MMIO region) are
+    // currently obtained from crosvm process arguments (guest_config). Obtain
+    // these via xenstore interface in runtime
     info!("Initializing Xen device backend interface for domain {}",
         guest_config.domid);
     let xen = Xen::new()
@@ -2116,14 +2119,23 @@ fn run_xen(guest_config: XenGuestConfig, cfg: Config) -> Result<ExitState> {
     // VM structure won't be used for VM memory handling in Xen case
     // (externally mapped)
     let xen_vm = XenVm::new(&xen)?;
+    let guest_memory = GuestMemory::from_regions(regions)?;
 
-    // Create virtio-rng module
-    // Note that most of the arguments are stubbed, since these won't
-    // be used for the device backend functinallity due to externally mapped
-    // memory
-    let rng = VirtioRngModule.create(&mut VirtioDeviceArgs {
-        vm: &xen_vm,
-        resources: &mut SystemAllocator::new(
+    // Create the MMIO bus and insert previously created device
+    let mmio_bus = Bus::new(BusType::Mmio);
+    let mut irq_events: Vec<(RawDescriptor, u32)> = Vec::new();
+    let mut irq_event_objects = Vec::new();
+
+    for device_config in &guest_config.devices {
+        info!(
+            "Creating Xen virtio device: {} at {:#x}, size={:#x}, irq={}",
+            device_config.name,
+            device_config.region.base,
+            device_config.region.size,
+            device_config.irq,
+        );
+
+        let mut resources = SystemAllocator::new(
             SystemAllocatorConfig {
                 io: None,
                 low_mmio: AddressRange::empty(),
@@ -2133,44 +2145,79 @@ fn run_xen(guest_config: XenGuestConfig, cfg: Config) -> Result<ExitState> {
             },
             None,
             &[],
-        )?,
-        add_control_tube: &mut |_| {},
-        protection_type: ProtectionType::Unprotected,
-        jail_config: None,
-        worker_process_pids: &mut BTreeSet::new(),
-    })?;
+        )?;
 
-    let guest_memory = GuestMemory::from_regions(regions)?;
+        let mut worker_process_pids = BTreeSet::new();
 
-    // Create the virtio-mmio transport using the Xen-backed guest memory.
-    let mut virtio_mmio_device = VirtioMmioDevice::new_with_queue_evt_signal(
-        guest_memory.clone(),
-        rng,
-        false,
-    )?;
-    
-    let irq_evt = IrqEdgeEvent::new()?;
-    virtio_mmio_device.assign_irq(&irq_evt, GUEST_DEVICE_SPI);
+        let virtio_device = match device_config.device_type {
+            XenDeviceType::Rng => {
+                VirtioRngModule.create(&mut VirtioDeviceArgs {
+                    vm: &xen_vm,
+                    resources: &mut resources,
+                    add_control_tube: &mut |_| {},
+                    protection_type: ProtectionType::Unprotected,
+                    jail_config: None,
+                    worker_process_pids: &mut worker_process_pids,
+                })?
+            }
 
-    // Insert the transport into the MMIO bus.
-    let device_config = guest_config.devices.first()
-        .ok_or_else(|| anyhow!("No virtio device configured"))?;
+            XenDeviceType::Net => {
+                let net_params = NetParameters {
+                    mode: NetParametersMode::TapName {
+                        tap_name: "tap0".to_string(),
+                        mac: None,
+                    },
+                    vq_pairs: None,
+                    vhost_net: None,
+                    packed_queue: false,
+                    pci_address: None,
+                    mrg_rxbuf: false,
+                };
 
-    // Create the MMIO bus and insert previously created device
-    let mmio_bus = Bus::new(BusType::Mmio);
+                net_params.create(&mut VirtioDeviceArgs {
+                    vm: &xen_vm,
+                    resources: &mut resources,
+                    add_control_tube: &mut |_| {},
+                    protection_type: ProtectionType::Unprotected,
+                    jail_config: None,
+                    worker_process_pids: &mut worker_process_pids,
+                })?
+            }
 
-    mmio_bus.insert(
-        Arc::new(Mutex::new(virtio_mmio_device)),
-        device_config.region.base,
-        device_config.region.size,
-    )?;
+            XenDeviceType::Block => {
+                return Err(anyhow!("Virtio-block is not implemented yet"));
+            }
+        };
+
+        let mut virtio_mmio_device =
+            VirtioMmioDevice::new_with_queue_evt_signal(
+                guest_memory.clone(),
+                virtio_device,
+                false,
+            )?;
+
+        let irq_evt = IrqEdgeEvent::new()?;
+
+        virtio_mmio_device.assign_irq(
+            &irq_evt,
+            device_config.irq,
+        );
+
+        mmio_bus.insert(
+            Arc::new(Mutex::new(virtio_mmio_device)),
+            device_config.region.base,
+            device_config.region.size,
+        )?;
+
+        irq_events.push((irq_evt.as_raw_descriptors()[0], device_config.irq));
+        irq_event_objects.push(irq_evt);
+    }
 
     // TODO: Running internal loop that process guest MMIO accesses
     // Integrate the runtime loop into run_vm()/run_control() if feasible
     ioreq_server.run_event_loop(
         &xen,
-        irq_evt.as_raw_descriptors()[0],
-        GUEST_DEVICE_SPI,
+        &irq_events,
         |req| handle_ioreq(&mmio_bus, req),
     )?;
 

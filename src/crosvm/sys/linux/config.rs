@@ -32,7 +32,17 @@ pub struct XenGuestConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct XenDeviceConfig {
     pub name: String,
+    pub device_type: XenDeviceType,
     pub region: DeviceRegion,
+    pub irq: u32,
+}
+
+#[cfg(all(target_arch = "aarch64", feature = "xen"))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum XenDeviceType {
+    Rng,
+    Net,
+    Block,
 }
 
 #[cfg(all(target_arch = "aarch64", feature = "xen"))]
