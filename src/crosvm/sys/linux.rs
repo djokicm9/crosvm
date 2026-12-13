@@ -2035,6 +2035,7 @@ fn run_xen(guest_config: XenGuestConfig, cfg: Config) -> Result<ExitState> {
     use devices::IrqEdgeEvent;
     use device_virtio_net::NetParameters;
     use device_virtio_net::NetParametersMode;
+    use device_virtio_block::DiskOption;
 
     // TODO: Guest memory layout is currently hardcoded. Obtain the guest memory
     // layout via xenstore and domain info interface.
@@ -2185,7 +2186,38 @@ fn run_xen(guest_config: XenGuestConfig, cfg: Config) -> Result<ExitState> {
             }
 
             XenDeviceType::Block => {
-                return Err(anyhow!("Virtio-block is not implemented yet"));
+                let disk = DiskOption {
+                    path: PathBuf::from("/root/disk.img"),
+                    read_only: false,
+                    root: false,
+                    sparse: false,
+                    direct: false,
+                    lock: false,
+                    block_size: 512,
+                    id: None,
+                    multiple_workers: false,
+                    async_executor: None,
+                    packed_queue: false,
+                    bootindex: None,
+                    pci_address: None,
+                    dontcache: false,
+                };
+
+                let disk_image = disk.open()?;
+                let base_features =
+                    virtio::base_features(ProtectionType::Unprotected);
+
+                Box::new(
+                    device_virtio_block::BlockAsync::new(
+                        base_features,
+                        disk_image,
+                        &disk,
+                        None,
+                        None,
+                        Some(1),
+                    )
+                    .context("failed to create block device")?,
+                )
             }
         };
 
